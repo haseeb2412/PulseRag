@@ -33,7 +33,7 @@ PulseRag/
 │       └── workers/
 │           ├── queue.ts         # Redis connection and BullMQ queue
 │           └── ingest.worker.ts # Document parsing, chunking, embedding, storage
-└── frontend/                    # Frontend work area; not covered by this backend guide
+└── frontend/                    # React UI for upload and live pipeline progress
 ```
 
 ## 3. File-by-file explanation
@@ -80,18 +80,19 @@ Starts a BullMQ worker with concurrency set to two jobs. For each job it:
 4. Normalizes whitespace and divides the text into 800-character chunks with 150-character overlap.
 5. Requests a 768-dimensional embedding from Gemini for each chunk.
 6. Inserts each content chunk and its embedding into `document_chunks`.
-7. Sets the document status to `completed`, or `failed` if processing throws an error.
+7. Publishes stage, percentage, message, and chunk counts as BullMQ job progress so the API and frontend can show what is happening.
+8. Sets the document status to `completed`, or `failed` if processing throws an error.
 
 BullMQ is configured to retry a failed upload job up to three attempts by the API enqueue call.
 
 ### `backend/src/rag/graph.ts`
 
-Defines the graph that answers a question. Its shared state carries the question, retrieved chunks, relevance decision, answer, and trace events. The graph has four nodes:
+Defines the graph that answers a question. Its shared state carries the question, retrieved chunks, relevance decision, answer, and trace events. It also emits live progress events to the streaming API route. The graph has four nodes:
 
-- **retrieve** — embeds the question and selects up to four nearest chunks using pgvector cosine distance.
-- **grade** — checks whether the best returned similarity score is at least `0.45`.
-- **generate** — when relevant context exists, asks Gemini to answer from that context and cite sources as `[Source N]`.
-- **fallback** — returns a no-context message when no chunks pass the relevance check.
+- **retrieve** — embeds the question and selects up to four nearest chunks using pgvector cosine distance; reports when retrieval finishes.
+- **grade** — checks whether the best returned similarity score is at least `0.45` and reports the match strength.
+- **generate** — when relevant context exists, reports that generation started, then asks Gemini to answer from that context and cite sources as `[Source N]`.
+- **fallback** — reports that context was not strong enough and returns a no-context message.
 
 `runRagGraph(question)` invokes the graph and returns an answer, retrieved sources, and a trace of the processing steps.
 
@@ -101,8 +102,9 @@ Creates and starts the Express application. It enables CORS and JSON parsing, co
 
 - `GET /` returns a basic service status.
 - `GET /health` runs `SELECT 1` against PostgreSQL and reports success or failure.
-- `GET /documents` returns document metadata and each document's chunk count.
-- `POST /documents` hashes an uploaded file, returns an existing record for duplicate content, or writes a queued document record and adds an ingestion job.
+- `GET /documents` returns document metadata, chunk counts, BullMQ progress, queue job IDs, and waiting queue positions when Redis is available.
+- `POST /documents` hashes an uploaded file, returns an existing record for duplicate content, or writes a queued document record and adds a uniquely identifiable ingestion job.
+- `POST /query/stream` emits server-sent events for the query steps, then sends the final answer and sources.
 - `POST /query` validates the question and invokes the RAG graph.
 
 The server listens on `PORT`, defaulting to `4000`.
@@ -136,28 +138,29 @@ Client
   → Worker marks the document completed
 ```
 
-The upload request returns before the background job completes. Clients can poll `GET /documents` to observe the current status.
+The upload request returns before the background job completes. The frontend polls `GET /documents` to observe status, progress, and waiting position. A queue job ID identifies the job; it is different from its current queue position.
 
 ### Question answering
 
 ```text
 Client
-  → POST /query with a question
+  → POST /query/stream with a question
+  → API streams progress events as they happen
   → RAG graph embeds the question with Gemini
   → PostgreSQL/pgvector finds the four closest chunks
-  → Relevance node checks the top similarity score
+  → Relevance node checks and reports the top similarity score
   → Gemini generates a source-cited answer, or fallback responds
-  → API returns answer, sources, and trace
+  → API streams the answer, sources, and trace
 ```
 
 ## 6. Running the backend locally
 
 Start Redis and configure `backend/.env` first. Initialize the Neon schema using the SQL in the root README. Install dependencies with `npm install` from the `backend/` directory.
 
-Start the API in one terminal:
+Start the API in one terminal from `backend/`:
 
 ```powershell
-npx tsx src/api/server.ts
+npm run dev
 ```
 
 Start the worker in another terminal from `backend/`:
@@ -166,7 +169,7 @@ Start the worker in another terminal from `backend/`:
 npx tsx src/workers/ingest.worker.ts
 ```
 
-The API may start when Redis is unavailable, but the ingestion queue will report connection errors and document processing will not work until Redis is reachable. The `/health` route checks PostgreSQL, not Redis or Gemini.
+The API may start when Redis is unavailable, but the ingestion queue will report connection errors and document processing will not work until Redis is reachable. The `/health` route checks PostgreSQL, not Redis or Gemini. Set `VITE_API_BASE_URL=http://localhost:4000` in `frontend/.env` and restart Vite to connect the frontend to this API.
 
 ## 7. Project overview
 

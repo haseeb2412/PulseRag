@@ -2,7 +2,7 @@
 
 PulseRAG is a document question-answering backend. It accepts PDF and text uploads, extracts and embeds their content, stores the chunks in PostgreSQL with pgvector, and answers questions by retrieving relevant passages and sending them to Gemini with source context.
 
-The repository also contains a `frontend/` directory, but the frontend is not covered by this backend setup yet.
+The repository also contains a React frontend in `frontend/`. It displays document-ingestion progress and streams the question-answering steps from the API.
 
 ## Architecture
 
@@ -23,7 +23,8 @@ flowchart LR
 1. A client uploads a file to `POST /documents` using multipart form field `file`.
 2. The API calculates a SHA-256 hash, avoids creating a second document record for an identical file, saves a new record as `queued`, and adds an ingestion job to BullMQ.
 3. The worker reads the job from Redis, extracts text, splits it into overlapping chunks, requests 768-dimensional embeddings from Gemini, and saves the chunks in Neon.
-4. A client sends a question to `POST /query`. The RAG graph embeds the question, retrieves the four closest chunks using cosine distance, checks whether the best similarity is at least `0.45`, and either generates a cited answer or returns a no-context response.
+4. The frontend polls `GET /documents` for BullMQ progress, current queue position, and the document status. The worker reports extraction, chunking, and embedding progress through BullMQ job progress.
+5. A client sends a question to `POST /query/stream`. The API streams the question embedding, retrieval, relevance check, and answer-generation stages as server-sent events. `POST /query` remains available for a single JSON response.
 
 ## Requirements
 
@@ -57,6 +58,8 @@ If the container already exists, start it with `docker start pulserag-redis`.
    REDIS_URL=redis://127.0.0.1:6379
    PORT=4000
    ```
+
+   The frontend reads `VITE_API_BASE_URL` from `frontend/.env`; set it to `http://localhost:4000` for local development. Restart Vite after changing frontend environment values.
 
    Use the PostgreSQL connection string for the Neon branch, database, and role you intend to use. A pooled Neon connection string is appropriate for the app's database pool.
 
@@ -114,9 +117,10 @@ The API listens on `http://localhost:4000` by default. Set `PORT` to change the 
 | --- | --- | --- |
 | `GET` | `/` | Returns a basic API status response. |
 | `GET` | `/health` | Checks PostgreSQL with `SELECT 1`. |
-| `GET` | `/documents` | Lists document records and their chunk counts. |
+| `GET` | `/documents` | Lists document records, chunk counts, worker progress, and waiting queue positions. |
 | `POST` | `/documents` | Accepts a file upload and queues ingestion. Maximum upload size is 10 MB. |
 | `POST` | `/query` | Answers a question using indexed document chunks. |
+| `POST` | `/query/stream` | Streams live RAG progress events, then returns the answer and sources. |
 
 ### Quick checks
 
@@ -156,6 +160,8 @@ curl.exe -i -H "Content-Type: application/json" -d '{"question":"What is this do
 - The API uses in-memory upload buffering and limits files to 10 MB.
 - Database schema is currently initialized with SQL in the Neon SQL Editor; there is no migration runner yet.
 - Redis is required for queued ingestion. The API can start without a responding worker, but uploads will not finish processing.
+- Queue positions describe jobs currently waiting in Redis. A queue job ID is also returned for identifying each ingestion job.
+- Query progress is streamed as it happens; document progress is read from BullMQ and refreshed by the frontend while the document is processing.
 
 ## More detail
 

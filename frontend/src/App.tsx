@@ -1,7 +1,17 @@
 import { useEffect, useState, type FormEvent } from "react";
 import "./App.css";
 
-const API_BASE = "http://localhost:4000";
+const API_BASE = import.meta.env.VITE_API_BASE_URL || "http://localhost:4000";
+
+interface IngestionProgress {
+  stage: string;
+  percent?: number;
+  message?: string;
+  completedChunks?: number;
+  totalChunks?: number;
+  chunksStored?: number;
+  failedDuring?: string;
+}
 
 interface DocumentItem {
   id: number;
@@ -10,6 +20,9 @@ interface DocumentItem {
   status: string;
   chunk_count: number;
   created_at: string;
+  queueJobId?: string | null;
+  queuePosition?: number | null;
+  progress?: IngestionProgress;
 }
 
 interface QuerySource {
@@ -25,21 +38,73 @@ interface QueryResponse {
   trace: string[];
 }
 
+interface QueryProgress {
+  type: "progress";
+  stage: string;
+  message: string;
+  chunkCount?: number;
+  similarity?: number;
+  relevant?: boolean;
+}
+
+type QueryStreamMessage =
+  | QueryProgress
+  | ({ type: "complete" } & QueryResponse)
+  | { type: "error"; message: string };
+
+const INGESTION_STEPS = [
+  { key: "fingerprint", title: "Fingerprint", detail: "Check file identity" },
+  { key: "queued", title: "Queue", detail: "Hand off the work" },
+  { key: "extracting", title: "Read text", detail: "Open the document" },
+  { key: "chunking", title: "Split text", detail: "Make small passages" },
+  { key: "embedding", title: "Understand", detail: "Create and save vectors" },
+  { key: "completed", title: "Ready", detail: "Ask questions" },
+];
+
+const STAGE_INDEX: Record<string, number> = {
+  fingerprint: 0,
+  queued: 1,
+  extracting: 2,
+  chunking: 3,
+  embedding: 4,
+  completed: 5,
+};
+
+function getDocumentStepIndex(document: DocumentItem) {
+  if (document.status === "completed") return INGESTION_STEPS.length - 1;
+  const stage = document.status === "failed"
+    ? document.progress?.failedDuring ?? "queued"
+    : document.progress?.stage ?? document.status;
+  return STAGE_INDEX[stage] ?? (document.status === "processing" ? 2 : 1);
+}
+
+function readStreamMessage(block: string): QueryStreamMessage | null {
+  const data = block
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trim())
+    .join("\n");
+  if (!data) return null;
+  return JSON.parse(data) as QueryStreamMessage;
+}
+
 export function App() {
   const [apiStatus, setApiStatus] = useState<"checking" | "online" | "offline">("checking");
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [uploadNotice, setUploadNotice] = useState<string>("");
+  const [uploadNotice, setUploadNotice] = useState("");
+  const [uploadError, setUploadError] = useState(false);
   const [uploading, setUploading] = useState(false);
-
   const [question, setQuestion] = useState("");
   const [queryLoading, setQueryLoading] = useState(false);
   const [queryResult, setQueryResult] = useState<QueryResponse | null>(null);
+  const [queryEvents, setQueryEvents] = useState<QueryProgress[]>([]);
+  const [queryError, setQueryError] = useState("");
 
   async function checkHealth() {
     try {
-      const res = await fetch(`${API_BASE}/health`);
-      setApiStatus(res.ok ? "online" : "offline");
+      const response = await fetch(`${API_BASE}/health`);
+      setApiStatus(response.ok ? "online" : "offline");
     } catch {
       setApiStatus("offline");
     }
@@ -47,196 +112,368 @@ export function App() {
 
   async function loadDocuments() {
     try {
-      const res = await fetch(`${API_BASE}/documents`);
-      if (!res.ok) return;
-      const data = await res.json();
+      const response = await fetch(`${API_BASE}/documents`);
+      if (!response.ok) return;
+      const data = await response.json();
       setDocuments(data.documents ?? []);
     } catch {
-      // Ignore transient poll errors while backend starts
+      // The next poll will retry while the API starts or reconnects.
     }
   }
 
   useEffect(() => {
-    checkHealth();
-    loadDocuments();
-    const interval = setInterval(() => {
-      checkHealth();
-      loadDocuments();
-    }, 4000);
-    return () => clearInterval(interval);
+    void checkHealth();
+    void loadDocuments();
+    const interval = window.setInterval(() => {
+      void checkHealth();
+      void loadDocuments();
+    }, 1500);
+    return () => window.clearInterval(interval);
   }, []);
 
-  async function handleUpload(e: FormEvent) {
-    e.preventDefault();
+  async function handleUpload(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
     if (!selectedFile) return;
 
     setUploading(true);
     setUploadNotice("");
+    setUploadError(false);
     try {
       const formData = new FormData();
       formData.append("file", selectedFile);
+      const response = await fetch(`${API_BASE}/documents`, { method: "POST", body: formData });
+      const data = await response.json();
 
-      const res = await fetch(`${API_BASE}/documents`, {
-        method: "POST",
-        body: formData,
-      });
-      const data = await res.json();
-
-      if (!res.ok) {
-        setUploadNotice(data.error || "Upload failed");
+      if (!response.ok) {
+        setUploadError(true);
+        setUploadNotice(data.error || "The upload could not be queued.");
       } else if (data.deduplicated) {
-        setUploadNotice(`Deduplicated (SHA-256 match): ${data.document.filename}`);
+        setUploadNotice(`This file is already in your library: ${data.document.filename}`);
       } else {
-        setUploadNotice(`Queued for ingestion (ID #${data.document.id}): ${data.document.filename}`);
+        setUploadNotice(
+          `File received. Queue ticket ${data.queueJobId ?? `document-${data.document.id}`} is waiting for the worker.`
+        );
       }
 
       await loadDocuments();
-    } catch (err) {
-      setUploadNotice(`Upload error: ${String(err)}`);
+    } catch (error) {
+      setUploadError(true);
+      setUploadNotice(`Could not reach the API: ${String(error)}`);
     } finally {
       setUploading(false);
     }
   }
 
-  async function handleQuery(e: FormEvent) {
-    e.preventDefault();
+  async function handleQuery(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
     if (!question.trim()) return;
 
     setQueryLoading(true);
+    setQueryResult(null);
+    setQueryEvents([]);
+    setQueryError("");
+
     try {
-      const res = await fetch(`${API_BASE}/query`, {
+      const response = await fetch(`${API_BASE}/query/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question }),
+        body: JSON.stringify({ question: question.trim() }),
       });
-      const data = await res.json();
-      setQueryResult(data);
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || `The query failed (${response.status})`);
+      }
+      if (!response.body) throw new Error("This browser could not open the live query stream.");
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let completed = false;
+
+      const handleBlock = (block: string) => {
+        const message = readStreamMessage(block);
+        if (!message) return;
+        if (message.type === "progress") {
+          setQueryEvents((current) => [...current, message]);
+        } else if (message.type === "complete") {
+          setQueryResult({ answer: message.answer, sources: message.sources, trace: message.trace });
+          completed = true;
+        } else {
+          throw new Error(message.message);
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        buffer += decoder.decode(value, { stream: !done });
+        let boundary = buffer.indexOf("\n\n");
+        while (boundary >= 0) {
+          handleBlock(buffer.slice(0, boundary));
+          buffer = buffer.slice(boundary + 2);
+          boundary = buffer.indexOf("\n\n");
+        }
+        if (done) break;
+      }
+      if (buffer.trim()) handleBlock(buffer);
+      if (!completed) throw new Error("The query stream ended before an answer arrived.");
+    } catch (error) {
+      setQueryError(error instanceof Error ? error.message : String(error));
     } finally {
       setQueryLoading(false);
     }
   }
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 p-6">
-      <header className="max-w-6xl mx-auto flex items-center justify-between border-b border-slate-800 pb-4">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight">PulseRAG Console</h1>
-          <p className="text-xs text-slate-400">
-            Async Queue Ingestion • SHA-256 Idempotency • pgvector • LangGraph Agent
-          </p>
+    <div className="pulse-app">
+      <header className="topbar">
+        <div className="brand-lockup">
+          <div className="brand-mark" aria-hidden="true">P</div>
+          <div>
+            <p className="eyebrow">DOCUMENT INTELLIGENCE WORKSPACE</p>
+            <h1>PulseRAG <span>Studio</span></h1>
+            <p className="brand-caption">Follow every step from file to answer.</p>
+          </div>
         </div>
-        <span className="px-3 py-1 rounded-full text-xs font-medium bg-slate-900 border border-slate-700">
-          API: {apiStatus}
-        </span>
+        <div className={`api-status api-status--${apiStatus}`} role="status">
+          <span className="status-light" />
+          API {apiStatus === "checking" ? "checking" : apiStatus}
+        </div>
       </header>
 
-      <main className="max-w-6xl mx-auto mt-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <section className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-slate-200">1. Document Ingestion & Queue</h2>
+      <main className="workspace-grid">
+        <section className="workspace-panel ingestion-panel">
+          <div className="panel-heading">
+            <div className="panel-number">01</div>
+            <div className="panel-title">
+              <p className="eyebrow">BUILD YOUR KNOWLEDGE BASE</p>
+              <h2>Bring in a document</h2>
+              <p>Watch the worker prepare it for questions.</p>
+            </div>
+            <span className="item-count">{documents.length} FILES</span>
+          </div>
 
-          <form onSubmit={handleUpload} className="flex flex-col sm:flex-row gap-3">
-            <input
-              type="file"
-              accept=".pdf,.txt,.md"
-              onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
-              className="block w-full text-xs text-slate-300 file:mr-3 file:py-2 file:px-3 file:rounded-lg file:border-0 file:bg-slate-800 file:text-slate-100 hover:file:bg-slate-700"
-            />
-            <button
-              type="submit"
-              disabled={!selectedFile || uploading}
-              className="px-4 py-2 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 cursor-pointer"
-            >
-              {uploading ? "Uploading..." : "Ingest"}
+          <form className="upload-form" onSubmit={handleUpload}>
+            <label className={`file-picker${selectedFile ? " file-picker--selected" : ""}`}>
+              <input
+                type="file"
+                accept=".pdf,.txt,.md"
+                onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)}
+              />
+              <span className="file-picker-icon" aria-hidden="true">↑</span>
+              <span className="file-picker-copy">
+                <strong>{selectedFile?.name ?? "Choose a document to begin"}</strong>
+                <small>PDF, TXT, or Markdown · up to 10 MB</small>
+              </span>
+              <span className="browse-label">Browse</span>
+            </label>
+            <button className="primary-button" type="submit" disabled={!selectedFile || uploading}>
+              {uploading ? "Sending file…" : "Upload document"}
+              <span aria-hidden="true">↗</span>
             </button>
           </form>
 
           {uploadNotice && (
-            <div className="text-xs px-3 py-2 rounded-lg bg-slate-800/90 border border-slate-700 text-slate-200">
-              {uploadNotice}
+            <div className={`upload-notice${uploadError ? " upload-notice--error" : ""}`} role="status">
+              <span aria-hidden="true">{uploadError ? "!" : "✓"}</span>
+              <p>{uploadNotice}</p>
             </div>
           )}
 
-          <div className="space-y-2 max-h-80 overflow-y-auto">
+          <div className="library-heading">
+            <div>
+              <h3>Ingestion activity</h3>
+              <p>Each card follows real worker progress.</p>
+            </div>
+            <span className="live-label"><span /> LIVE</span>
+          </div>
+
+          <div className="document-list">
             {documents.length === 0 ? (
-              <p className="text-xs text-slate-400">No documents indexed yet.</p>
+              <div className="empty-state">
+                <span className="empty-state-icon" aria-hidden="true">＋</span>
+                <strong>Your library is waiting</strong>
+                <p>Choose a document above to start its journey.</p>
+              </div>
             ) : (
-              documents.map((doc) => (
-                <div
-                  key={doc.id}
-                  className="p-3 rounded-lg bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <p className="text-xs font-medium text-slate-200 truncate">{doc.filename}</p>
-                    <p className="text-[11px] text-slate-500 truncate">
-                      SHA-256: {doc.sha256_hash.slice(0, 12)}... • Chunks: {doc.chunk_count}
-                    </p>
-                  </div>
-                  <span className="text-[11px] px-2 py-0.5 rounded bg-slate-800 text-slate-300 shrink-0">
-                    {doc.status}
-                  </span>
-                </div>
-              ))
+              documents.map((document) => {
+                const currentStep = getDocumentStepIndex(document);
+                const failed = document.status === "failed";
+                const done = document.status === "completed";
+                return (
+                  <article className="document-card" key={document.id}>
+                    <div className="document-card-heading">
+                      <div className="document-symbol" aria-hidden="true">▤</div>
+                      <div className="document-identity">
+                        <h4 title={document.filename}>{document.filename}</h4>
+                        <p>FILE #{document.id} <span>·</span> SHA-256 <code>{document.sha256_hash.slice(0, 12)}…</code></p>
+                      </div>
+                      <span className={`document-status document-status--${document.status}`}>
+                        {document.status}
+                      </span>
+                    </div>
+
+                    <div className="queue-ticket">
+                      <span>{document.status === "queued" ? "QUEUE POSITION" : "QUEUE JOB"}</span>
+                      <strong>
+                        {document.status === "queued" && document.queuePosition
+                          ? `#${document.queuePosition}`
+                          : document.status === "processing"
+                            ? "Worker active"
+                            : document.queueJobId ?? "Not available"}
+                      </strong>
+                      <small>{document.queueJobId ?? `Document ${document.id}`}</small>
+                    </div>
+
+                    <div className="progress-caption">
+                      <span className={`progress-orb${failed ? " progress-orb--failed" : done ? " progress-orb--done" : ""}`}>
+                        {failed ? "!" : done ? "✓" : "✦"}
+                      </span>
+                      <p>{document.progress?.message ?? "Waiting for the ingestion worker"}</p>
+                      <strong>{document.progress?.percent ?? 0}%</strong>
+                    </div>
+                    <div
+                      className="progress-track"
+                      role="progressbar"
+                      aria-label={`Ingestion progress for ${document.filename}`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={document.progress?.percent ?? 0}
+                    >
+                      <span
+                        className={failed ? "progress-fill progress-fill--failed" : "progress-fill"}
+                        style={{ width: `${Math.max(0, Math.min(100, document.progress?.percent ?? 0))}%` }}
+                      />
+                    </div>
+
+                    <ol className="ingestion-steps">
+                      {INGESTION_STEPS.map((step, index) => {
+                        const isFailedStep = failed && index === currentStep;
+                        const state = isFailedStep
+                          ? "failed"
+                          : done || index < currentStep
+                            ? "done"
+                            : index === currentStep
+                              ? "active"
+                              : "waiting";
+                        return (
+                          <li className={`ingestion-step ingestion-step--${state}`} key={step.key}>
+                            <span className="step-marker">{state === "done" ? "✓" : state === "failed" ? "!" : index + 1}</span>
+                            <span className="step-copy">
+                              <strong>{step.title}</strong>
+                              <small>{step.detail}</small>
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ol>
+
+                    <div className="document-footer">
+                      <span>{document.progress?.completedChunks ?? document.chunk_count} passages saved</span>
+                      <span>{document.progress?.totalChunks ? `${document.progress.totalChunks} total` : ""}</span>
+                    </div>
+                  </article>
+                );
+              })
             )}
           </div>
         </section>
 
-        <section className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-slate-200">2. Agentic RAG Query & Graph Trace</h2>
+        <section className="workspace-panel query-panel">
+          <div className="panel-heading">
+            <div className="panel-number panel-number--mint">02</div>
+            <div className="panel-title">
+              <p className="eyebrow">ASK YOUR KNOWLEDGE BASE</p>
+              <h2>Find an answer</h2>
+              <p>See how the agent finds and uses context.</p>
+            </div>
+          </div>
 
-          <form onSubmit={handleQuery} className="flex gap-2">
+          <form className="query-form" onSubmit={handleQuery}>
+            <label className="visually-hidden" htmlFor="question-input">Your question</label>
             <input
+              id="question-input"
               type="text"
               value={question}
-              onChange={(e) => setQuestion(e.target.value)}
-              placeholder="Ask a question about your uploaded documents..."
-              className="flex-1 px-3 py-2 rounded-lg text-xs bg-slate-950 border border-slate-800 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-indigo-500"
+              onChange={(event) => setQuestion(event.target.value)}
+              placeholder="Ask something about your documents…"
             />
-            <button
-              type="submit"
-              disabled={!question.trim() || queryLoading}
-              className="px-4 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 cursor-pointer"
-            >
-              {queryLoading ? "Running..." : "Ask"}
+            <button className="ask-button" type="submit" disabled={!question.trim() || queryLoading}>
+              {queryLoading ? "Working…" : "Ask Pulse"}
+              <span aria-hidden="true">↗</span>
             </button>
           </form>
 
+          <div className="query-flow-heading">
+            <div>
+              <h3>Answer journey</h3>
+              <p>{queryLoading ? "Following the live backend steps" : "The steps appear here as they happen"}</p>
+            </div>
+            {queryLoading && <span className="thinking-indicator"><i /> THINKING</span>}
+          </div>
+
+          {queryEvents.length > 0 ? (
+            <ol className="query-timeline" aria-live="polite">
+              {queryEvents.map((event, index) => {
+                const workingOnEvent =
+                  queryLoading &&
+                  index === queryEvents.length - 1 &&
+                  ["question_embedding", "answer_generation"].includes(event.stage);
+                return (
+                <li className={`query-event${workingOnEvent ? " query-event--active" : ""}`} key={`${event.stage}-${index}`}>
+                  <span className="query-event-marker">{workingOnEvent ? "…" : index + 1}</span>
+                  <div>
+                    <strong>{event.message}</strong>
+                    {event.chunkCount !== undefined && <small>{event.chunkCount} passages matched</small>}
+                    {event.similarity !== undefined && (
+                      <small>Match strength {event.similarity.toFixed(2)} · {event.relevant ? "context accepted" : "context not strong enough"}</small>
+                    )}
+                  </div>
+                  {!workingOnEvent && <span className="event-check">✓</span>}
+                </li>
+                );
+              })}
+              {queryLoading && <li className="query-event query-event--active"><span className="query-event-marker">…</span><div><strong>Working on the next step</strong><small>Waiting for the backend</small></div></li>}
+            </ol>
+          ) : (
+            <div className="query-empty-state">
+              <div className="query-orbit" aria-hidden="true"><span>✦</span></div>
+              <strong>Your answer will take shape here</strong>
+              <p>Ask a question to watch retrieval, relevance checks, and answer generation.</p>
+            </div>
+          )}
+
+          {queryError && <div className="query-error" role="alert">{queryError}</div>}
+
           {queryResult && (
-            <div className="space-y-3">
-              <div className="flex flex-wrap gap-1.5">
-                {queryResult.trace?.map((step, i) => (
-                  <span
-                    key={i}
-                    className="text-[11px] px-2 py-0.5 rounded bg-indigo-950/80 border border-indigo-800/60 text-indigo-200"
-                  >
-                    {step}
-                  </span>
-                ))}
-              </div>
-
-              <div className="p-3 rounded-lg bg-slate-950/80 border border-slate-800 text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
-                {queryResult.answer}
-              </div>
-
+            <div className="answer-card">
+              <div className="answer-heading"><span>✦</span><div><p className="eyebrow">PULSERAG RESPONSE</p><h3>Here’s what I found</h3></div></div>
+              <p className="answer-text">{queryResult.answer}</p>
               {queryResult.sources?.length > 0 && (
-                <div className="space-y-1.5">
-                  <p className="text-[11px] font-semibold text-slate-400">Retrieved Chunks</p>
-                  {queryResult.sources.map((src, i) => (
-                    <div
-                      key={i}
-                      className="p-2.5 rounded-lg bg-slate-950/60 border border-slate-800/80 text-[11px] text-slate-300"
-                    >
-                      <span className="font-medium text-slate-200">
-                        {src.filename} (sim: {Number(src.similarity).toFixed(2)})
-                      </span>
-                      <p className="text-slate-400 mt-1 line-clamp-2">{src.content}</p>
-                    </div>
+                <div className="source-list">
+                  <h4>Document passages used</h4>
+                  {queryResult.sources.map((source, index) => (
+                    <details className="source-card" key={`${source.id}-${index}`}>
+                      <summary>
+                        <span><b>{String(index + 1).padStart(2, "0")}</b> {source.filename}</span>
+                        <small>{Number(source.similarity).toFixed(2)} match</small>
+                      </summary>
+                      <p>{source.content}</p>
+                    </details>
                   ))}
                 </div>
+              )}
+              {queryResult.trace?.length > 0 && (
+                <p className="technical-trace">Backend trace: {queryResult.trace.join(" → ")}</p>
               )}
             </div>
           )}
         </section>
       </main>
+
+      <footer className="workspace-footer">
+        <span>PulseRAG <b>·</b> documents become searchable knowledge</span>
+        <span>Connected to <code>{API_BASE}</code></span>
+      </footer>
     </div>
   );
 }

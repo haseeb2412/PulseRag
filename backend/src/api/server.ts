@@ -3,7 +3,7 @@ import cors from "cors";
 import multer from "multer";
 import crypto from "crypto";
 import { pool } from "../db/pool.js";
-import { ingestionQueue } from "../workers/queue.js";
+import { ingestionQueue, redisConnection } from "../workers/queue.js";
 import { runRagGraph } from "../rag/graph.js";
 
 const app = express();
@@ -35,7 +35,45 @@ app.get("/documents", async (_req, res) => {
      GROUP BY d.id
      ORDER BY d.created_at DESC`
   );
-  res.json({ documents: rows });
+  const [waitingJobs, activeJobs] =
+    redisConnection.status === "ready"
+      ? await Promise.all([
+          ingestionQueue.getJobs(["waiting"], 0, -1).catch(() => []),
+          ingestionQueue.getJobs(["active"], 0, -1).catch(() => []),
+        ])
+      : [[], []];
+  const liveJobs = [...waitingJobs, ...activeJobs];
+  const queuePositions = new Map(waitingJobs.map((job, index) => [String(job.id), index + 1]));
+  const documents = await Promise.all(
+    rows.map(async (doc) => {
+      const queueJobId = `document-${doc.id}`;
+      // Match by document ID as well to support jobs queued before custom job IDs were added.
+      const job = liveJobs.find((candidate) => String(candidate.id) === queueJobId)
+        ?? liveJobs.find((candidate) => String(candidate.data?.documentId) === String(doc.id));
+      const storedProgress = job?.progress;
+      const progress =
+        storedProgress && typeof storedProgress === "object"
+          ? storedProgress
+          : {
+              stage: doc.status,
+              percent: doc.status === "completed" ? 100 : doc.status === "failed" ? 100 : 0,
+              message:
+                doc.status === "completed"
+                  ? "Document is ready to search"
+                  : doc.status === "failed"
+                    ? "Document processing failed"
+                    : "Waiting for the ingestion worker",
+            };
+
+      return {
+        ...doc,
+        progress,
+        queueJobId: job?.id ?? null,
+        queuePosition: job ? queuePositions.get(String(job.id)) ?? null : null,
+      };
+    })
+  );
+  res.json({ documents });
 });
 
 app.post("/documents", upload.single("file"), async (req, res) => {
@@ -59,18 +97,58 @@ app.post("/documents", upload.single("file"), async (req, res) => {
   );
   const doc = inserted.rows[0];
 
-  await ingestionQueue.add(
-    "ingest-doc",
-    {
-      documentId: doc.id,
-      filename: req.file.originalname,
-      mimeType: req.file.mimetype,
-      fileBase64: req.file.buffer.toString("base64"),
-    },
-    { attempts: 3, backoff: { type: "exponential", delay: 2000 } }
-  );
+  const queueJobId = `document-${doc.id}`;
+  let job;
+  try {
+    job = await ingestionQueue.add(
+      "ingest-doc",
+      {
+        documentId: doc.id,
+        filename: req.file.originalname,
+        mimeType: req.file.mimetype,
+        fileBase64: req.file.buffer.toString("base64"),
+      },
+      {
+        jobId: queueJobId,
+        attempts: 3,
+        backoff: { type: "exponential", delay: 2000 },
+      }
+    );
+  } catch (err) {
+    await pool.query("UPDATE documents SET status = 'failed' WHERE id = $1", [doc.id]);
+    return res.status(503).json({ error: `Could not queue document: ${String(err)}` });
+  }
 
-  res.status(202).json({ deduplicated: false, document: doc });
+  res.status(202).json({ deduplicated: false, document: doc, queueJobId: job.id });
+});
+
+app.post("/query/stream", async (req, res) => {
+  const { question } = req.body;
+  if (!question || typeof question !== "string") {
+    return res.status(400).json({ error: "Question is required" });
+  }
+
+  res.status(200).set({
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache, no-transform",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+  });
+  res.flushHeaders();
+
+  const send = (event: Record<string, unknown>) => {
+    if (!res.writableEnded) res.write(`data: ${JSON.stringify(event)}\n\n`);
+  };
+
+  send({ type: "progress", stage: "received", message: "Question received" });
+  try {
+    const result = await runRagGraph(question, (event) => send({ type: "progress", ...event }));
+    send({ type: "complete", ...result });
+  } catch (err) {
+    send({ type: "error", message: err instanceof Error ? err.message : String(err) });
+  } finally {
+    res.end();
+  }
 });
 
 app.post("/query", async (req, res) => {

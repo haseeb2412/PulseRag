@@ -16,8 +16,7 @@ if (!process.env.DATABASE_URL) {
 
 export const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
-});
-
-pool.on("connect", async (client) => {
-  await pgvector.registerTypes(client);
+  onConnect: async (client) => {
+    await pgvector.registerTypes(client);
+  },
 });

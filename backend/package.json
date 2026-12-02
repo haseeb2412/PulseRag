@@ -1,5 +1,9 @@
 {
   "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/api/server.ts",
+    "dev:worker": "tsx watch src/workers/ingest.worker.ts"
+  },
   "dependencies": {
     "@google/genai": "^3.6.1",
     "@langchain/core": "^1.5.1",
