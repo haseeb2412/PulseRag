@@ -283,7 +283,7 @@ export function WorkspacePage({
                     <div className="document-card-heading">
                       <div className="document-symbol" aria-hidden="true">▤</div>
                       <div className="document-identity">
-                        <h4 title={document.filename}>{document.filename}</h4>
+                        <h4>Document</h4>
                         <p>FILE #{document.id} <span>·</span> SHA-256 <code>{document.sha256_hash.slice(0, 12)}…</code></p>
                       </div>
                       <span className={`document-status document-status--${document.status}`}>
