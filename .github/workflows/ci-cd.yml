@@ -2,9 +2,9 @@ name: PulseRAG CI/CD
 
 on:
   push:
-    branches: [main, develop]
+    branches: [main, develop, haseeb]
   pull_request:
-    branches: [main, develop]
+    branches: [main, develop, haseeb]
   workflow_dispatch:
 
 permissions:
