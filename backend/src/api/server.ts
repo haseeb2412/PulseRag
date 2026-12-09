@@ -7,7 +7,6 @@ import { ingestionQueue, redisConnection } from "../workers/queue.js";
 import { runRagGraph } from "../rag/graph.js";
 
 const app = express();
-const PORT = Number(process.env.PORT || 4000);
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024 } });
 
 app.use(cors());
@@ -165,8 +164,6 @@ app.post("/query", async (req, res) => {
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`PulseRAG API running on http://localhost:${PORT}`);
-});
+export default app;
 
 

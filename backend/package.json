@@ -1,7 +1,7 @@
 {
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/api/server.ts",
+    "dev": "tsx watch src/api/dev-server.ts",
     "dev:worker": "tsx watch src/workers/ingest.worker.ts"
   },
   "dependencies": {
