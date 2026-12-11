@@ -51,6 +51,7 @@ async function retrieveNode(state: typeof RagState.State, report: ProgressReport
             1 - (c.embedding <=> $1) AS similarity
      FROM document_chunks c
      JOIN documents d ON d.id = c.document_id
+     WHERE d.status = 'completed'
      ORDER BY c.embedding <=> $1
      LIMIT 4`,
     [pgvector.toSql(queryVec)]

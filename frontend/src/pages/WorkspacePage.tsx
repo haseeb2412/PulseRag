@@ -18,8 +18,6 @@ interface DocumentItem {
   status: string;
   chunk_count: number;
   created_at: string;
-  queueJobId?: string | null;
-  queuePosition?: number | null;
   progress?: IngestionProgress;
 }
 
@@ -52,7 +50,6 @@ type QueryStreamMessage =
 
 const INGESTION_STEPS = [
   { key: "fingerprint", title: "Fingerprint", detail: "Check file identity" },
-  { key: "queued", title: "Queue", detail: "Hand off the work" },
   { key: "extracting", title: "Read text", detail: "Open the document" },
   { key: "chunking", title: "Split text", detail: "Make small passages" },
   { key: "embedding", title: "Understand", detail: "Create and save vectors" },
@@ -61,17 +58,16 @@ const INGESTION_STEPS = [
 
 const STAGE_INDEX: Record<string, number> = {
   fingerprint: 0,
-  queued: 1,
-  extracting: 2,
-  chunking: 3,
-  embedding: 4,
-  completed: 5,
+  extracting: 1,
+  chunking: 2,
+  embedding: 3,
+  completed: 4,
 };
 
 function getDocumentStepIndex(document: DocumentItem) {
   if (document.status === "completed") return INGESTION_STEPS.length - 1;
   const stage = document.status === "failed"
-    ? document.progress?.failedDuring ?? "queued"
+    ? document.progress?.failedDuring ?? "fingerprint"
     : document.progress?.stage ?? document.status;
   return STAGE_INDEX[stage] ?? (document.status === "processing" ? 2 : 1);
 }
@@ -104,7 +100,7 @@ export function WorkspacePage({
 
   async function loadDocuments() {
     try {
-      const response = await fetch(`${API_BASE}/documents`);
+      const response = await fetch(`${API_BASE}/documents`, { cache: "no-store" });
       if (!response.ok) return;
       const data = await response.json();
       setDocuments(data.documents ?? []);
@@ -137,17 +133,24 @@ export function WorkspacePage({
       const formData = new FormData();
       formData.append("file", selectedFile);
       const response = await fetch(`${API_BASE}/documents`, { method: "POST", body: formData });
-      const data = await response.json();
+      const responseText = await response.text();
+      let data: { error?: string; deduplicated?: boolean; document?: DocumentItem };
+      try {
+        data = responseText ? JSON.parse(responseText) : {};
+      } catch {
+        const detail = responseText.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 240);
+        data = {
+          error: `The API returned a non-JSON error page (HTTP ${response.status}). ${detail || "Check the backend deployment logs."}`,
+        };
+      }
 
-      if (!response.ok) {
+      if (!response.ok || data.error) {
         setUploadError(true);
-        setUploadNotice(data.error || "The upload could not be queued.");
+        setUploadNotice(data.error || "The document could not be processed.");
       } else if (data.deduplicated) {
-        setUploadNotice(`This file is already in your library: ${data.document.filename}`);
+        setUploadNotice(`This file is already in your library: ${data.document?.filename ?? "Document"}`);
       } else {
-        setUploadNotice(
-          `File received. Queue ticket ${data.queueJobId ?? `document-${data.document.id}`} is waiting for the worker.`
-        );
+        setUploadNotice("Document processed and ready to search.");
       }
 
       await loadDocuments();
@@ -226,7 +229,7 @@ export function WorkspacePage({
             <div className="panel-title">
               <p className="eyebrow">BUILD YOUR KNOWLEDGE BASE</p>
               <h2>Bring in a document</h2>
-              <p>Watch the worker prepare it for questions.</p>
+              <p>Watch the API prepare it for questions.</p>
             </div>
             <span className="item-count">{documents.length} FILES</span>
           </div>
@@ -261,7 +264,7 @@ export function WorkspacePage({
           <div className="library-heading">
             <div>
               <h3>Ingestion activity</h3>
-              <p>Each card follows real worker progress.</p>
+              <p>Each card follows the processing steps saved by the API.</p>
             </div>
             <span className="live-label"><span /> LIVE</span>
           </div>
@@ -291,23 +294,11 @@ export function WorkspacePage({
                       </span>
                     </div>
 
-                    <div className="queue-ticket">
-                      <span>{document.status === "queued" ? "QUEUE POSITION" : "QUEUE JOB"}</span>
-                      <strong>
-                        {document.status === "queued" && document.queuePosition
-                          ? `#${document.queuePosition}`
-                          : document.status === "processing"
-                            ? "Worker active"
-                            : document.queueJobId ?? "Not available"}
-                      </strong>
-                      <small>{document.queueJobId ?? `Document ${document.id}`}</small>
-                    </div>
-
                     <div className="progress-caption">
                       <span className={`progress-orb${failed ? " progress-orb--failed" : done ? " progress-orb--done" : ""}`}>
                         {failed ? "!" : done ? "✓" : "✦"}
                       </span>
-                      <p>{document.progress?.message ?? "Waiting for the ingestion worker"}</p>
+                      <p>{document.progress?.message ?? "Preparing this document"}</p>
                       <strong>{document.progress?.percent ?? 0}%</strong>
                     </div>
                     <div

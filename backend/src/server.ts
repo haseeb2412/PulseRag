@@ -5,5 +5,3 @@ const app = express();
 app.use(api);
 
 export default app;
-
-// commit

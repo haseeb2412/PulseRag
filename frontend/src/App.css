@@ -282,10 +282,6 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px 
 .document-status--completed { border-color: #28614d; background: #143126; color: #87dfb8; }
 .document-status--processing { border-color: #4a5890; background: #20294a; color: #b7c3ff; }
 .document-status--failed { border-color: #713f48; background: #351b22; color: #ffafb9; }
-.queue-ticket { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; margin: 11px 0 10px; padding: 7px 9px; border: 1px solid #263246; border-radius: 8px; background: #0b111a; }
-.queue-ticket > span { color: #95a2b6; font-size: 11px; font-weight: 750; letter-spacing: 0.1em; }
-.queue-ticket strong { color: #a9baf0; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
-.queue-ticket small { margin-left: auto; color: #8d9aae; font-size: 11px; }
 
 .progress-caption { display: flex; min-width: 0; align-items: center; gap: 7px; }
 .progress-orb { display: grid; flex: 0 0 auto; width: 18px; height: 18px; place-items: center; border: 1px solid #46598b; border-radius: 50%; background: #202d4e; color: #b4c2ff; font-size: 11px; }
@@ -385,7 +381,6 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px 
   .step-marker { width: 17px; height: 17px; font-size: 10px; }
   .step-copy strong { font-size: 11px; }
   .step-copy small { font-size: 11px; }
-  .queue-ticket small { width: 100%; margin-left: 0; }
   .workspace-footer { flex-direction: column; }
 }
 
@@ -482,8 +477,8 @@ body, .app-shell { background: #f5f4ef; color: #29372f; }
 .document-identity p, .document-identity code, .empty-state p, .query-empty-state p { color: #68756c; }
 .document-status--completed, .progress-orb--done { border-color: #cbe0d0; background: #edf6ef; color: #2f704c; }
 .document-status--processing { border-color: #d3dfd2; background: #f0f5ed; color: #426c4c; }
-.queue-ticket, .empty-state, .query-empty-state, .flow-footnote { border-color: #e1e4dc; background: #f8f9f5; }
-.queue-ticket strong, .progress-caption > strong, .workspace-footer b { color: #467052; }
+.empty-state, .query-empty-state, .flow-footnote { border-color: #e1e4dc; background: #f8f9f5; }
+.progress-caption > strong, .workspace-footer b { color: #467052; }
 .progress-caption p, .step-copy strong, .query-event > div strong { color: #526359; }
 .progress-track { background: #e6e9e2; }
 .progress-fill { background: #588360; }
@@ -641,9 +636,6 @@ body { background: #f4f6f9; }
 .document-status--completed { border-color: #c6e2d3; background: #edf8f1; color: #286c4e; }
 .document-status--processing { border-color: #cedaee; background: #eff4fb; color: #3d6092; }
 .document-status--failed { border-color: #eccdd0; background: #fff2f3; color: #9a414a; }
-.queue-ticket { border-color: #dce4ed; background: #f7f9fb; }
-.queue-ticket > span, .queue-ticket small { color: #68788d; }
-.queue-ticket strong { color: #426492; }
 .progress-orb { border-color: #cfdaea; background: #eef3fa; color: #45689a; }
 .progress-orb--done { border-color: #c6e2d3; background: #edf8f1; color: #287052; }
 .progress-orb--failed { border-color: #eccdd0; background: #fff2f3; color: #9a414a; }
@@ -782,7 +774,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline-color
 .logic-list strong { color: #ccd7e7; font-size: 11px; }
 .logic-list p { margin: 3px 0 0; color: #9ca9b9; font-size: 11px; line-height: 1.5; }
 
-.architecture-strip { display: grid; grid-template-columns: minmax(0, 1fr) 18px minmax(0, 1fr) 18px minmax(0, 1fr) 18px minmax(0, 1fr) 18px minmax(0, 1fr); align-items: center; gap: 5px; padding: 14px; border: 1px solid #283448; border-radius: 13px; background: #0d141f; }
+.architecture-strip { display: grid; grid-template-columns: minmax(0, 1fr) 18px minmax(0, 1fr) 18px minmax(0, 1fr) 18px minmax(0, 1fr); align-items: center; gap: 5px; padding: 14px; border: 1px solid #283448; border-radius: 13px; background: #0d141f; }
 .architecture-strip > div { display: flex; min-width: 0; flex-direction: column; gap: 5px; padding: 10px 8px; border: 1px solid #2a384d; border-radius: 9px; background: #121c2a; }
 .architecture-strip > div > span { color: #92a5cf; font-size: 11px; font-weight: 800; }
 .architecture-strip strong { color: #d4deee; font-size: 11px; line-height: 1.3; }
@@ -804,7 +796,7 @@ button:focus-visible, input:focus-visible, summary:focus-visible { outline-color
 @media (max-width: 1050px) {
   .app-shell { grid-template-columns: 205px minmax(0, 1fr); }
   .app-main { padding-right: 22px; padding-left: 22px; }
-  .architecture-strip { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .architecture-strip { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .architecture-strip > b { display: none; }
   .library-list strong { flex-basis: 100px; }
 }

@@ -5,7 +5,7 @@ export function AboutPage() {
         <p className="eyebrow">THE IDEA</p>
         <h2>Make a folder of documents feel like a conversation.</h2>
         <p>PulseRAG turns PDFs and text files into a searchable knowledge base. Ask a question in everyday language and get an answer grounded in relevant passages from your files.</p>
-        <div className="hero-tags"><span>Private knowledge base</span><span>Background processing</span><span>Source-aware answers</span></div>
+        <div className="hero-tags"><span>Private knowledge base</span><span>Visible processing steps</span><span>Source-aware answers</span></div>
       </div>
 
       <section className="info-section">
@@ -21,7 +21,7 @@ export function AboutPage() {
         <div className="section-intro"><p className="eyebrow">THE SIMPLE LOGIC</p><h3>Prepare once, search many times.</h3></div>
         <ol className="logic-list">
           <li><span>1</span><div><strong>Upload and identify</strong><p>The API fingerprints the file and skips identical content.</p></div></li>
-          <li><span>2</span><div><strong>Prepare in the background</strong><p>A worker extracts text, divides it into passages, and creates embeddings.</p></div></li>
+          <li><span>2</span><div><strong>Prepare the document</strong><p>The API extracts text, divides it into passages, creates embeddings, and saves progress as it works.</p></div></li>
           <li><span>3</span><div><strong>Find relevant context</strong><p>A question is embedded and compared with saved passage vectors.</p></div></li>
           <li><span>4</span><div><strong>Answer with sources</strong><p>The AI gets the best context and returns an answer, or a fallback if the matches are weak.</p></div></li>
         </ol>

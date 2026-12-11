@@ -1,83 +1,64 @@
 # PulseRAG
 
-PulseRAG is a document question-answering app. Upload a PDF or text file, follow its processing steps, then ask questions and see the passages used to form each answer.
+PulseRAG turns PDF and text files into a searchable knowledge base. Upload a file, watch the API prepare its passages, then ask questions and see which passages support each answer.
 
-## How the project works
-
-### Document ingestion
+## Architecture
 
 ```mermaid
 flowchart LR
-    U[User] --> FE[React workspace]
+    U[User] --> FE[React frontend]
     FE -->|Upload file| API[Express API]
-    API -->|SHA-256 deduplication and document record| PG[(Neon PostgreSQL + pgvector)]
-    API -->|Create ingestion job| R[(Redis + BullMQ)]
-    R --> W[Ingestion worker]
-    W -->|Extract text and split into overlapping chunks| W
-    W -->|Create 768-dimensional embeddings| G[Google Gemini API]
-    W -->|Store chunks and vectors| PG
-    FE -->|Poll status, queue position, and progress| API
+    API -->|Save document and progress| DB[(Neon PostgreSQL + pgvector)]
+    API -->|Extract and split text| API
+    API -->|Create passage embeddings| G[Google Gemini]
+    API -->|Save passages and vectors| DB
+    FE -->|Refresh progress| API
+    FE -->|Ask a question| API
+    API -->|Embed question and retrieve matches| DB
+    API -->|Generate grounded answer| G
+    API -->|Stream answer and sources| FE
 ```
 
-### Question answering
+The upload request stays open while the API processes the document. The API saves its current stage and percentage in PostgreSQL, and the frontend refreshes the document list to display that progress. No separate job service is needed.
 
-```mermaid
-flowchart LR
-    U[User question] --> FE[React workspace]
-    FE -->|POST /query/stream| API[Express API]
-    API -->|Embed question| G[Google Gemini API]
-    API -->|Cosine similarity search| PG[(Neon PostgreSQL + pgvector)]
-    PG -->|Relevant document passages| API
-    API -->|Question plus retrieved context| G
-    G -->|Grounded answer| API
-    API -->|Stream progress, answer, and sources| FE
-```
+## Technology choices
 
-The ingestion worker runs as a separate process so uploads can be queued and processed in the background. The frontend shows each ingestion stage and streams query progress to the user.
-
-## Technologies and why they are used
-
-| Technology | Why it is used |
+| Technology | Role |
 | --- | --- |
-| React + TypeScript | Builds a typed, interactive interface for upload, progress, and question answering. |
-| Vite | Runs the frontend development server and creates its production build. |
-| Node.js + Express | Provides the HTTP API for uploads, document status, and questions. |
-| BullMQ + Redis | Queues ingestion jobs and tracks their progress outside the API request. |
-| Neon PostgreSQL | Stores document records and extracted text passages in a hosted PostgreSQL database. |
-| pgvector | Stores embeddings and finds passages by vector similarity. |
-| Google Gemini | Creates text embeddings and generates answers from retrieved passages. |
-| pdf-parse | Extracts text from uploaded PDF files. |
-| LangGraph | Organizes question answering into retrieval, relevance, and response stages. |
-| GitHub Actions | Type-checks the backend, lints and builds the frontend, and publishes the frontend build artifact on `main`. |
+| React, TypeScript, and Vite | Build the interactive website and its development/production bundles. |
+| Node.js and Express | Provide the upload, document-list, health, and question-answering API. |
+| Neon PostgreSQL | Store document records, extracted passages, and ingestion progress. |
+| pgvector | Store passage embeddings and find passages with similar meaning. |
+| Google Gemini | Create embeddings and generate answers from retrieved document passages. |
+| `pdf-parse` | Extract text from uploaded PDF files. |
+| LangGraph | Organize retrieval, relevance checking, answer generation, and fallback. |
+| GitHub Actions | Check the backend and build/deploy the frontend. |
 
 ## Project layout
 
 ```text
 backend/
-  src/api/server.ts           Express API and HTTP routes
-  src/db/pool.ts              PostgreSQL connection and pgvector setup
+  src/api/server.ts           Express routes, uploads, and direct ingestion request
+  src/db/pool.ts              Neon PostgreSQL connection
   src/rag/graph.ts             Retrieval and answer-generation workflow
-  src/workers/queue.ts         Redis connection and BullMQ queue
-  src/workers/ingest.worker.ts PDF/text processing, chunking, and embeddings
+  src/services/ingest.ts       PDF/text extraction, chunking, embeddings, and progress
+  src/server.ts               Vercel Express entry point
 frontend/
-  src/App.tsx                 App shell and navigation
+  src/App.tsx                 App shell, navigation, and API status
   src/pages/                  Workspace, flow chart, about, and explanation pages
   src/config.ts               Frontend API base URL
-.github/workflows/ci-cd.yml   GitHub Actions checks and build artifact
+.github/workflows/            CI and GitHub Pages deployment workflows
 ```
 
 ## Requirements
 
 - Node.js 22 or later and npm
 - A Neon PostgreSQL database with permission to enable the `vector` extension
-- Redis (Docker is one way to run it locally)
 - A Google Gemini API key
 
-## Setup
+## Local setup
 
 ### 1. Install dependencies
-
-From the repository root, install each app's dependencies:
 
 ```powershell
 cd backend
@@ -94,15 +75,14 @@ Create `backend/.env` with your own credentials:
 ```env
 DATABASE_URL=postgresql://USER:PASSWORD@HOST/DATABASE?sslmode=require
 GEMINI_API_KEY=your_gemini_api_key
-REDIS_URL=redis://127.0.0.1:6379
 PORT=4000
 ```
 
-Use the connection string for your Neon database. Do not commit `.env` files or expose their values publicly.
+Keep this file private; do not commit it or share its contents.
 
-### 3. Initialize the Neon database
+### 3. Initialize Neon
 
-Run this SQL in the Neon SQL Editor for the database referenced by `DATABASE_URL`:
+Run this in the Neon SQL Editor for the database used by `DATABASE_URL`:
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -111,7 +91,8 @@ CREATE TABLE documents (
   id BIGSERIAL PRIMARY KEY,
   sha256_hash TEXT NOT NULL UNIQUE,
   filename TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued',
+  status TEXT NOT NULL DEFAULT 'processing',
+  progress JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -131,19 +112,16 @@ CREATE INDEX document_chunks_embedding_cosine_idx
   ON document_chunks USING hnsw (embedding vector_cosine_ops);
 ```
 
-The embedding dimension in the database must match the dimension configured in the backend. The HNSW index is optional for a small local development database.
+If you already have the older PulseRAG tables, add the progress column before deploying this version:
 
-### 4. Start Redis
-
-If Docker Desktop is installed, run:
-
-```powershell
-docker run -d --name pulserag-redis -p 6379:6379 redis:7
+```sql
+ALTER TABLE documents
+  ADD COLUMN IF NOT EXISTS progress JSONB NOT NULL DEFAULT '{}'::jsonb;
 ```
 
-If the container already exists, start it with `docker start pulserag-redis`. If Redis is hosted elsewhere, set `REDIS_URL` to that connection URL.
+Older unfinished records will not resume automatically. Upload those files again after deploying; failed or unfinished records can be retried by uploading the same file.
 
-### 5. Configure the frontend
+### 4. Configure and run the frontend
 
 Create `frontend/.env`:
 
@@ -151,45 +129,37 @@ Create `frontend/.env`:
 VITE_API_BASE_URL=http://localhost:4000
 ```
 
-Restart the frontend development server after changing this value.
-
-## Run locally
-
-Run each process in its own terminal, from the repository root.
-
-**Terminal 1 — API:**
+Run the backend in one terminal:
 
 ```powershell
 cd backend
 npm run dev
 ```
 
-**Terminal 2 — ingestion worker:**
-
-```powershell
-cd backend
-npm run dev:worker
-```
-
-**Terminal 3 — frontend:**
+Run the frontend in another terminal:
 
 ```powershell
 cd frontend
 npm run dev
 ```
 
-Open the Vite URL shown in the frontend terminal (usually `http://localhost:5173`). The API runs at `http://localhost:4000` by default.
+Open the Vite URL shown in the frontend terminal, usually `http://localhost:5173`.
 
 ## Check the API
 
-Open `http://localhost:4000/` or run in PowerShell:
-
 ```powershell
-curl.exe http://localhost:4000/
-curl.exe http://localhost:4000/health
+curl.exe -i http://localhost:4000/
+curl.exe -i http://localhost:4000/health
+curl.exe -i http://localhost:4000/documents
 ```
 
-The root route returns `{"status":"ok","service":"pulserag-api"}`. The health route also checks the PostgreSQL connection.
+Upload a file (replace the path):
+
+```powershell
+curl.exe -i -F "file=@C:\path\to\document.pdf" http://localhost:4000/documents
+```
+
+The upload response arrives after processing finishes. It returns the document and number of saved passages, or an error if processing failed.
 
 ## API routes
 
@@ -197,16 +167,19 @@ The root route returns `{"status":"ok","service":"pulserag-api"}`. The health ro
 | --- | --- | --- |
 | `GET` | `/` | Basic API status. |
 | `GET` | `/health` | Checks the PostgreSQL connection. |
-| `GET` | `/documents` | Lists documents, chunk counts, queue positions, and ingestion progress. |
-| `POST` | `/documents` | Accepts a PDF or text upload and queues ingestion (maximum 10 MB). |
+| `GET` | `/documents` | Lists documents, passage counts, status, and saved progress. |
+| `POST` | `/documents` | Reads, embeds, and stores a PDF/text upload (maximum 10 MB). The request remains open until processing finishes. |
 | `POST` | `/query` | Answers a question in a single JSON response. |
-| `POST` | `/query/stream` | Streams query progress, the answer, and its sources. |
+| `POST` | `/query/stream` | Streams retrieval progress, the answer, and its sources. |
 
-## CI/CD workflow
+## Deployment notes
 
-`.github/workflows/ci-cd.yml` runs on pushes and pull requests targeting `main`, `develop`, or `haseeb`, and can also be started manually from GitHub Actions. It installs dependencies, type-checks the backend, lints and builds the frontend, and uploads the frontend build as an artifact on pushes to `main`. A hosting provider is not configured, so the workflow does not deploy the site.
+- Deploy the backend API from the `backend/` directory and set `DATABASE_URL` and `GEMINI_API_KEY` in Vercel Production environment variables.
+- The API function is configured for a maximum duration of 300 seconds. Large documents or slow model responses can still exceed the host's execution limit.
+- The GitHub Pages workflow builds the frontend with `VITE_API_BASE_URL=https://pulserag-backend.vercel.app`.
+- Apply the `progress` column migration to the production Neon database before the first deployment of this version.
 
 ## More documentation
 
-- [Backend documentation](backend/README.md) — API details, database setup, and curl examples.
-- [Backend explanation](backend/explanation.md) — source-file walkthrough and beginner-friendly concepts.
+- [Backend setup and API guide](backend/README.md)
+- [Backend file walkthrough and beginner explanation](backend/explanation.md)

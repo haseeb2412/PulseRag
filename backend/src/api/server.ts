@@ -3,7 +3,7 @@ import cors from "cors";
 import multer from "multer";
 import crypto from "crypto";
 import { pool } from "../db/pool.js";
-import { ingestionQueue, redisConnection } from "../workers/queue.js";
+import { ingestDocument } from "../services/ingest.js";
 import { runRagGraph } from "../rag/graph.js";
 
 const app = express();
@@ -27,98 +27,82 @@ app.get("/health", async (_req, res) => {
 
 app.get("/documents", async (_req, res) => {
   const { rows } = await pool.query(
-    `SELECT d.id, d.filename, d.sha256_hash, d.status, d.created_at,
+    `SELECT d.id, d.filename, d.sha256_hash, d.status, d.progress, d.created_at,
             COUNT(c.id)::int AS chunk_count
      FROM documents d
      LEFT JOIN document_chunks c ON c.document_id = d.id
      GROUP BY d.id
      ORDER BY d.created_at DESC`
   );
-  const [waitingJobs, activeJobs] =
-    redisConnection.status === "ready"
-      ? await Promise.all([
-          ingestionQueue.getJobs(["waiting"], 0, -1).catch(() => []),
-          ingestionQueue.getJobs(["active"], 0, -1).catch(() => []),
-        ])
-      : [[], []];
-  const liveJobs = [...waitingJobs, ...activeJobs];
-  const queuePositions = new Map(waitingJobs.map((job, index) => [String(job.id), index + 1]));
-  const documents = await Promise.all(
-    rows.map(async (doc) => {
-      const queueJobId = `document-${doc.id}`;
-      // Match by document ID as well to support jobs queued before custom job IDs were added.
-      const job = liveJobs.find((candidate) => String(candidate.id) === queueJobId)
-        ?? liveJobs.find((candidate) => String(candidate.data?.documentId) === String(doc.id));
-      const storedProgress = job?.progress;
-      const progress =
-        storedProgress && typeof storedProgress === "object"
-          ? storedProgress
-          : {
-              stage: doc.status,
-              percent: doc.status === "completed" ? 100 : doc.status === "failed" ? 100 : 0,
-              message:
-                doc.status === "completed"
-                  ? "Document is ready to search"
-                  : doc.status === "failed"
-                    ? "Document processing failed"
-                    : "Waiting for the ingestion worker",
-            };
-
-      return {
-        ...doc,
-        progress,
-        queueJobId: job?.id ?? null,
-        queuePosition: job ? queuePositions.get(String(job.id)) ?? null : null,
-      };
-    })
-  );
-  res.json({ documents });
+  const documents = rows.map((doc) => ({
+    ...doc,
+    progress: doc.progress ?? {
+      stage: doc.status,
+      percent: doc.status === "completed" || doc.status === "failed" ? 100 : 0,
+      message: doc.status === "completed"
+        ? "Document is ready to search"
+        : doc.status === "failed"
+          ? "Document processing failed"
+          : "Processing document",
+    },
+  }));
+  res.set("Cache-Control", "no-store").json({ documents });
 });
 
 app.post("/documents", upload.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "No file uploaded" });
 
   const sha256 = crypto.createHash("sha256").update(req.file.buffer).digest("hex");
+  const initialProgress = {
+    stage: "fingerprint",
+    percent: 5,
+    message: "Fingerprint created; preparing document processing",
+    updatedAt: new Date().toISOString(),
+  };
 
   // Idempotency check: skip duplicate files
   const existing = await pool.query("SELECT * FROM documents WHERE sha256_hash = $1", [sha256]);
+  let doc;
   if (existing.rows.length > 0) {
-    return res.status(200).json({
-      deduplicated: true,
-      message: "Identical document already indexed (SHA-256 match)",
-      document: existing.rows[0],
+    doc = existing.rows[0];
+    if (doc.status === "completed") {
+      return res.status(200).json({
+        deduplicated: true,
+        message: "Identical document already indexed (SHA-256 match)",
+        document: doc,
+      });
+    }
+    const lastProgressAt = Date.parse(doc.progress?.updatedAt ?? "");
+    const processingIsStale = !Number.isFinite(lastProgressAt) || Date.now() - lastProgressAt > 5 * 60 * 1000;
+    if (doc.status === "processing" && !processingIsStale) {
+      return res.status(409).json({ error: "This document is already being processed", documentId: doc.id });
+    }
+    await pool.query(
+      "UPDATE documents SET filename = $2, status = 'processing', progress = $3::jsonb WHERE id = $1",
+      [doc.id, req.file.originalname, JSON.stringify(initialProgress)]
+    );
+  } else {
+    const inserted = await pool.query(
+      `INSERT INTO documents (sha256_hash, filename, status, progress)
+       VALUES ($1, $2, 'processing', $3::jsonb) RETURNING *`,
+      [sha256, req.file.originalname, JSON.stringify(initialProgress)]
+    );
+    doc = inserted.rows[0];
+  }
+
+  try {
+    const result = await ingestDocument(Number(doc.id), req.file.buffer, req.file.mimetype);
+    const { rows } = await pool.query(
+      "SELECT id, filename, sha256_hash, status, progress, created_at FROM documents WHERE id = $1",
+      [doc.id]
+    );
+    return res.status(201).json({ deduplicated: false, document: rows[0], ...result });
+  } catch (err) {
+    return res.status(500).json({
+      error: err instanceof Error ? err.message : String(err),
+      documentId: doc.id,
     });
   }
-
-  const inserted = await pool.query(
-    "INSERT INTO documents (sha256_hash, filename, status) VALUES ($1, $2, 'queued') RETURNING *",
-    [sha256, req.file.originalname]
-  );
-  const doc = inserted.rows[0];
-
-  const queueJobId = `document-${doc.id}`;
-  let job;
-  try {
-    job = await ingestionQueue.add(
-      "ingest-doc",
-      {
-        documentId: doc.id,
-        filename: req.file.originalname,
-        mimeType: req.file.mimetype,
-        fileBase64: req.file.buffer.toString("base64"),
-      },
-      {
-        jobId: queueJobId,
-        attempts: 3,
-        backoff: { type: "exponential", delay: 2000 },
-      }
-    );
-  } catch (err) {
-    await pool.query("UPDATE documents SET status = 'failed' WHERE id = $1", [doc.id]);
-    return res.status(503).json({ error: `Could not queue document: ${String(err)}` });
-  }
-
-  res.status(202).json({ deduplicated: false, document: doc, queueJobId: job.id });
 });
 
 app.post("/query/stream", async (req, res) => {
@@ -162,6 +146,13 @@ app.post("/query", async (req, res) => {
   } catch (err) {
     res.status(500).json({ error: String(err) });
   }
+});
+
+app.use((err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error("PulseRAG API request failed:", err);
+  const error = err instanceof Error ? err : new Error(String(err));
+  const status = (error as Error & { status?: number }).status;
+  res.status(status && status >= 400 && status < 600 ? status : 500).json({ error: error.message });
 });
 
 export default app;

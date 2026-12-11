@@ -1,11 +1,10 @@
 const INGESTION_FLOW = [
   { title: "Choose a file", description: "A person selects a PDF or text file in the React workspace.", owner: "FRONTEND", tags: ["React", "Vite"] },
   { title: "Check its fingerprint", description: "Express hashes the file with SHA-256 and checks whether it is already saved.", owner: "API", tags: ["Express", "SHA-256"] },
-  { title: "Create a job", description: "The document record is saved, then BullMQ places an ingestion job in the queue.", owner: "API + DATABASE", tags: ["BullMQ", "Neon Postgres"] },
-  { title: "Wait in line", description: "Redis holds the job until a worker is ready to take it.", owner: "QUEUE", tags: ["Redis"] },
-  { title: "Prepare the text", description: "The worker extracts PDF text, cleans it, and splits it into overlapping passages.", owner: "WORKER", tags: ["pdf-parse", "TypeScript"] },
-  { title: "Make it searchable", description: "Gemini embeds each passage; PostgreSQL stores the text and pgvector embedding.", owner: "AI + DATABASE", tags: ["Gemini", "pgvector", "Neon"] },
-  { title: "Show progress", description: "The frontend polls the API for worker progress, queue position, and final status.", owner: "FRONTEND", tags: ["GET /documents", "BullMQ progress"] },
+  { title: "Create a fingerprint", description: "The API calculates a SHA-256 fingerprint and checks whether this file is already saved.", owner: "API", tags: ["Express", "SHA-256"] },
+  { title: "Read and split text", description: "The API reads PDF or text content and splits it into overlapping passages.", owner: "API", tags: ["pdf-parse", "TypeScript"] },
+  { title: "Make passages searchable", description: "The API asks Gemini for an embedding for each passage and saves text and vectors in Neon.", owner: "API + AI + DATABASE", tags: ["Gemini", "pgvector", "Neon"] },
+  { title: "Save progress", description: "Each step and its percentage are stored in PostgreSQL; the frontend refreshes the document list to display them.", owner: "DATABASE + FRONTEND", tags: ["GET /documents", "PostgreSQL progress"] },
 ];
 
 const QUERY_FLOW = [
@@ -63,9 +62,9 @@ export function FlowChartPage() {
         <h2>Documents go in. Grounded answers come out.</h2>
         <p>Follow the document path to prepare searchable knowledge, then the question path to retrieve the best passages and build an answer.</p>
       </div>
-      <FlowLane number="01" title="Prepare a document" subtitle="This work runs in the background, so the upload can return quickly." steps={INGESTION_FLOW} />
+      <FlowLane number="01" title="Prepare a document" subtitle="The API processes the upload directly and saves each progress step in the database." steps={INGESTION_FLOW} />
       <FlowLane number="02" title="Answer a question" subtitle="The graph streams its real steps to the browser while it works." steps={QUERY_FLOW} accent="mint" />
-      <div className="flow-footnote"><span className="flow-footnote-icon">i</span><p><strong>Why are Redis and Neon both here?</strong> Redis is the temporary waiting room for jobs. Neon is the durable home for documents, passages, and vectors.</p></div>
+      <div className="flow-footnote"><span className="flow-footnote-icon">i</span><p><strong>Where is the processing state stored?</strong> Neon stores the document, its passages and vectors, and the latest progress step. The API handles the processing during the upload request.</p></div>
     </div>
   );
 }
