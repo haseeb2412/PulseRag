@@ -1,3 +1,4 @@
+import { CanvasFactory } from "pdf-parse/worker";
 import { PDFParse } from "pdf-parse";
 import { GoogleGenAI } from "@google/genai";
 import pgvector from "pgvector/pg";
@@ -26,7 +27,7 @@ function chunkText(text: string, chunkSize = 800, overlap = 150): string[] {
 }
 
 async function extractPdfText(buffer: Buffer): Promise<string> {
-  const parser = new PDFParse({ data: buffer });
+  const parser = new PDFParse({ data: buffer, CanvasFactory });
   try {
     return (await parser.getText()).text;
   } finally {
